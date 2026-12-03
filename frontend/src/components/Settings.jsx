@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Save, Camera } from 'lucide-react';
+import { apiFetch } from '../api';
 
 const Settings = () => {
     const [cameraSource, setCameraSource] = useState('0'); // Default to webcam 0
@@ -7,7 +8,7 @@ const Settings = () => {
 
     useEffect(() => {
         // Fetch current config
-        fetch('http://localhost:8000/config/camera')
+        apiFetch('/config/camera')
             .then(res => res.json())
             .then(data => {
                 setCameraSource(String(data.source));
@@ -20,7 +21,7 @@ const Settings = () => {
             const formData = new FormData();
             formData.append('source', cameraSource);
 
-            const response = await fetch('http://localhost:8000/config/camera', {
+            const response = await apiFetch('/config/camera', {
                 method: 'POST',
                 body: formData
             });

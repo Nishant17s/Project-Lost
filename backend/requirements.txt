@@ -1,12 +1,21 @@
-fastapi
-uvicorn
-opencv-python
-ultralytics
-torch
-torchvision
-numpy
-pillow
-python-multipart
-websockets
-sqlalchemy
-supervision<0.31  # ByteTrack (tracking) removed in supervision 0.31.0
+# Pinned for reproducible builds. Bump deliberately, re-run the test suite.
+fastapi==0.115.6
+uvicorn[standard]==0.32.1
+opencv-python==4.10.0.84
+ultralytics==8.3.49
+torch==2.5.1
+torchvision==0.20.1
+numpy==1.26.4
+pillow==11.0.0
+python-multipart==0.0.20
+websockets==14.1
+sqlalchemy==2.0.36
+supervision==0.25.0  # ByteTrack (tracking) removed in supervision 0.31.0
+scipy==1.14.1
+PyJWT==2.10.1
+passlib[bcrypt]==1.7.4
+bcrypt==4.0.1
+
+# Dev / test
+httpx==0.28.1
+pytest==8.3.4

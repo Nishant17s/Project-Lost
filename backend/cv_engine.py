@@ -1,62 +1,112 @@
+"""Core computer-vision engine: detection, tracking, adaptive matching.
+
+Design notes
+------------
+- Heavy models (YOLO + ResNet50 matcher) load lazily on first use so the API
+  can start (and be tested) quickly, or run without them when
+  LOSTITEM_DISABLE_ML=1 (a stub matcher is used instead).
+- Items are registered under an engine key (``{owner_id}:{name}``) so two
+  users can both have a "wallet" without colliding. Detection results carry
+  the display name and owner id.
+- Learned matcher state (confidence, threshold, location priors) is
+  persisted to the database so it survives restarts.
+"""
+
+import logging
 import os
 import time
-import cv2
+
 import numpy as np
-from ultralytics import YOLO
 from PIL import Image
+
+from config import settings
+
+logger = logging.getLogger("lostitem.cv")
 
 import supervision as sv  # Roboflow's open-source computer-vision toolkit
 
-from adaptive_matcher import EnsembleMatcher
 from performance_tracker import PerformanceTracker
+from database import load_matcher_state, save_matcher_state
 
-# Detection model strategy: a preferred model with automatic failover.
-# - MODEL_PREFERRED defaults to Ultralytics YOLOv11n (the current flagship;
-#   weights auto-download on first use). Override via the YOLO_MODEL env var,
-#   e.g. YOLO_MODEL=yolov10n.pt to try Tsinghua's NMS-free YOLOv10.
-# - MODEL_FALLBACK is the committed yolov8n.pt, used whenever the preferred
-#   model cannot be loaded (offline/download failure) or errors mid-inference.
-MODEL_PREFERRED = os.environ.get("YOLO_MODEL", "yolo11n.pt")
 MODEL_FALLBACK = "yolov8n.pt"
+
+
+class _StubMatcher:
+    """Deterministic stub used when ML is disabled (tests / dev without GPU).
+
+    Registers items and matches any crop whose average colour is close to the
+    reference. Just enough behaviour for API-level tests.
+    """
+
+    def __init__(self):
+        self._refs = {}
+        self._thresholds = {}
+
+    def register_item(self, key, image):
+        arr = np.asarray(image.convert("RGB").resize((32, 32)), dtype=np.float32)
+        self._refs[key] = arr.mean(axis=(0, 1))
+
+    def remove_item(self, key):
+        self._refs.pop(key, None)
+
+    def match(self, crop_image, detected_location="unknown"):
+        if not self._refs:
+            return None, 0.0
+        try:
+            if isinstance(crop_image, np.ndarray):
+                arr = (
+                    np.asarray(crop_image, dtype=np.float32).reshape(-1, 3)
+                    .mean(axis=0)[::-1]
+                )  # BGR -> RGB
+            else:
+                arr = np.asarray(
+                    crop_image.convert("RGB").resize((32, 32)), dtype=np.float32
+                ).mean(axis=(0, 1))
+        except Exception:
+            return None, 0.0
+        best, best_score = None, 0.0
+        for key, ref in self._refs.items():
+            dist = float(np.linalg.norm(arr - ref))  # 0..~441
+            score = max(0.0, 1.0 - dist / 200.0)
+            if score > 0.5 and score > best_score:
+                best, best_score = key, score
+        return best, best_score
+
+    def feedback_true_positive(self, key):
+        pass
+
+    def feedback_false_positive(self, key):
+        pass
+
+    def feedback_false_negative(self, key):
+        pass
+
+    def restore_confidence(self, key, value):
+        pass
+
+    def restore_location_priors(self, key, priors):
+        pass
+
+    def get_confidence(self, key):
+        return 0.0
+
+    def get_threshold(self, key):
+        return 0.5
+
+    def get_location_priors(self, key):
+        return {}
+
+    @property
+    def registered_item_names(self):
+        return list(self._refs.keys())
 
 
 class CVEngine:
     def __init__(self):
-        self.model_name, self.model = self._init_models()
-
-        print("Initialising Adaptive Ensemble Matcher (ResNet50 multi-scale)...")
-        self.ensemble_matcher = EnsembleMatcher()
-        print("Adaptive Ensemble Matcher ready.")
-
-    def _init_models(self):
-        """Load the preferred detection model, falling back to the committed
-        YOLOv8n if it cannot be loaded (e.g. offline or download failure)."""
-        for candidate in (MODEL_PREFERRED, MODEL_FALLBACK):
-            try:
-                print(f"Loading detection model '{candidate}'...")
-                model = YOLO(candidate)
-                print(f"Detection model '{candidate}' loaded.")
-                return candidate, model
-            except Exception as e:
-                print(f"Could not load detection model '{candidate}': {e}")
-        raise RuntimeError(
-            "No YOLO detection model could be loaded. Install torch/ultralytics "
-            "and ensure network access for the first download."
-        )
-
-    def _infer(self, frame):
-        """Run detection with the active model; if it fails, retry with the
-        old committed model so the stream keeps working on a model error."""
-        try:
-            return self.model(frame)
-        except Exception as e:
-            print(f"Detection model '{self.model_name}' failed: {e}")
-            if self.model_name != MODEL_FALLBACK:
-                print(f"Falling back to committed model '{MODEL_FALLBACK}'...")
-                self.model = YOLO(MODEL_FALLBACK)
-                self.model_name = MODEL_FALLBACK
-                return self.model(frame)
-            raise
+        self._model = None
+        self._model_name = None
+        self._matcher = None
+        self._yolo = None
 
         # Supervision (Roboflow): multi-object tracking + box/label annotators
         self.tracker = sv.ByteTrack(
@@ -74,134 +124,231 @@ class CVEngine:
 
         self.performance_tracker = PerformanceTracker()
 
-        # Keep a lightweight name list for backward compatibility
-        self.registered_items = []  # List of {name, path}
-        self.tracked_objects = {}   # Map of name -> {last_seen, status, etc.}
+        # key -> {name, owner_id, path}
+        self.registered_items = {}
+        # display name -> tracking state (last_seen, status, ...)
+        self.tracked_objects = {}
+        logger.info(
+            "CV engine initialised (ML %s).", "disabled" if settings.disable_ml else "lazy-loaded"
+        )
+
+    # ------------------------------------------------------------------
+    # Lazy model access
+    # ------------------------------------------------------------------
+
+    @property
+    def matcher(self):
+        if self._matcher is None:
+            if settings.disable_ml:
+                self._matcher = _StubMatcher()
+            else:
+                from adaptive_matcher import EnsembleMatcher
+
+                logger.info("Loading ensemble matcher (ResNet50 multi-scale)...")
+                self._matcher = EnsembleMatcher()
+        return self._matcher
+
+    @property
+    def model(self):
+        if self._model is None:
+            self._model, self._model_name = self._init_models()
+        return self._model
+
+    def _init_models(self):
+        """Load the preferred detection model, falling back to the committed
+        YOLOv8n if it cannot be loaded (e.g. offline or download failure)."""
+        from ultralytics import YOLO
+
+        for candidate in (settings.yolo_model, MODEL_FALLBACK):
+            try:
+                logger.info("Loading detection model '%s'...", candidate)
+                model = YOLO(candidate)
+                logger.info("Detection model '%s' loaded.", candidate)
+                return model, candidate
+            except Exception as exc:
+                logger.warning("Could not load detection model '%s': %s", candidate, exc)
+        raise RuntimeError(
+            "No YOLO detection model could be loaded. Install torch/ultralytics "
+            "and ensure network access for the first download."
+        )
+
+    def _infer(self, frame):
+        """Run detection with the active model; on failure, retry with the
+        committed fallback so the stream keeps working."""
+        try:
+            return self.model(frame)
+        except Exception as exc:
+            logger.error("Detection model '%s' failed: %s", self._model_name, exc)
+            if self._model_name != MODEL_FALLBACK:
+                from ultralytics import YOLO
+
+                logger.info("Falling back to committed model '%s'...", MODEL_FALLBACK)
+                self._model, self._model_name = YOLO(MODEL_FALLBACK), MODEL_FALLBACK
+                return self._model(frame)
+            raise
 
     # ------------------------------------------------------------------
     # Feature extraction (thin wrapper – delegates to ensemble matcher)
     # ------------------------------------------------------------------
 
     def extract_features(self, image):
-        """Return a 6144-D multi-scale feature vector for *image*."""
-        return self.ensemble_matcher.extractor.extract(image)
+        """Return the ensemble feature representation for *image*."""
+        if settings.disable_ml:
+            raise RuntimeError("Feature extraction requires ML mode")
+        return self.matcher.extractor.extract(image)
 
     # ------------------------------------------------------------------
     # Registration / removal
     # ------------------------------------------------------------------
 
-    def register_object(self, image_path, name):
-        image = Image.open(image_path)
-        self.ensemble_matcher.register_item(name, image)
-        self.registered_items.append({"name": name, "path": image_path})
-        print(f"Registered '{name}' with multi-scale ensemble features.")
+    @staticmethod
+    def item_key(owner_id, name):
+        return f"{owner_id}:{name}" if owner_id is not None else name
 
-    def remove_object(self, name):
-        """Remove a registered object by name."""
-        self.ensemble_matcher.remove_item(name)
-        self.registered_items = [
-            item for item in self.registered_items if item["name"] != name
-        ]
-        if name in self.tracked_objects:
-            del self.tracked_objects[name]
-        print(f"Removed '{name}' from CV Engine.")
+    def register_object(self, image_path, name, owner_id=None, restore_state=True):
+        """Register an item's reference image under an owner-scoped key."""
+        key = self.item_key(owner_id, name)
+        image = Image.open(image_path)
+        self.matcher.register_item(key, image)
+        self.registered_items[key] = {
+            "name": name,
+            "owner_id": owner_id,
+            "path": image_path,
+        }
+        if restore_state:
+            state = load_matcher_state(key)
+            if state:
+                confidence, threshold, priors = state
+                self.matcher.restore_confidence(key, confidence)
+                self.matcher.restore_location_priors(key, priors)
+        logger.info("Registered '%s' (key=%s).", name, key)
+        return key
+
+    def remove_object(self, key):
+        """Remove a registered object by engine key."""
+        self.matcher.remove_item(key)
+        self.registered_items.pop(key, None)
+        info = self.tracked_objects.pop(self._display_name(key), None)
+        logger.info("Removed key=%s from CV engine.", key)
+
+    def _display_name(self, key):
+        info = self.registered_items.get(key)
+        return info["name"] if info else key
+
+    def _owner_id(self, key):
+        info = self.registered_items.get(key)
+        return info["owner_id"] if info else None
+
+    def get_tracking_info(self, key):
+        """Return the in-memory tracking state for an engine key, if any."""
+        return self.tracked_objects.get(self._display_name(key))
+
+    # ------------------------------------------------------------------
+    # Detection
+    # ------------------------------------------------------------------
 
     def get_location_context(self, item_box, all_detections):
-        """
-        Determine the location of an item based on other detections.
-        item_box: [x1, y1, x2, y2]
-        all_detections: list of dicts with 'box' and 'label'
-        """
+        """Determine the location of an item based on other detections."""
         ix1, iy1, ix2, iy2 = item_box
         item_center = ((ix1 + ix2) / 2, (iy1 + iy2) / 2)
-        
+
         possible_locations = []
-        
         for det in all_detections:
             if det["box"] == item_box:
                 continue
-                
             dx1, dy1, dx2, dy2 = det["box"]
-            label = det["label"].split(" ")[0] # Remove confidence/score
-            
-            # Check if item center is inside the other object's box
+            label = det["label"].split(" ")[0]
             if dx1 < item_center[0] < dx2 and dy1 < item_center[1] < dy2:
                 possible_locations.append(f"on/in {label}")
-                
+
         if possible_locations:
             return ", ".join(possible_locations)
         return "visible"
 
     def process_frame(self, frame):
-        # 1. YOLO inference (with automatic model fallback) -> Supervision
+        """Run detection + tracking + adaptive matching on one frame.
+
+        Returns (detections, annotated_frame) where detections is a list of
+        dicts with box/label/confidence/matched/location/name/owner_id/key.
+        """
+        # 1. YOLO inference (with automatic model fallback)
         results = self._infer(frame)
         detections_sv = sv.Detections.from_ultralytics(results)
 
-        # 2. ByteTrack multi-object tracking -> stable tracker_id per object
+        # 2. ByteTrack multi-object tracking
         if len(detections_sv) > 0:
             detections_sv = self.tracker.update_with_detections(detections_sv)
 
-        raw_detections = []  # For location context (aligned with tracked rows)
+        raw_detections = []
         for i in range(len(detections_sv)):
             x1, y1, x2, y2 = map(int, detections_sv.xyxy[i].tolist())
             track_id = detections_sv.tracker_id[i]
-            raw_detections.append({
-                "box": [x1, y1, x2, y2],
-                "label": self.model.names[int(detections_sv.class_id[i])],
-                "conf": float(detections_sv.confidence[i]),
-                "tracker_id": int(track_id) if track_id is not None else None,
-            })
+            raw_detections.append(
+                {
+                    "box": [x1, y1, x2, y2],
+                    "label": self.model.names[int(detections_sv.class_id[i])],
+                    "conf": float(detections_sv.confidence[i]),
+                    "tracker_id": int(track_id) if track_id is not None else None,
+                }
+            )
 
-        # 3. Adaptive ensemble matching for registered items
+        # 3. Adaptive matching of registered items
         detections = []
         labels = []
         for raw in raw_detections:
             x1, y1, x2, y2 = raw["box"]
-            label = raw["label"]
-            conf = raw["conf"]
-            track_id = raw["tracker_id"]
+            label, conf, track_id = raw["label"], raw["conf"], raw["tracker_id"]
 
-            # Extract crop
             crop = frame[y1:y2, x1:x2]
             if crop.size == 0:
                 labels.append("invalid")
                 continue
 
-            # Determine spatial location context for location-prior lookup
             location = self.get_location_context(raw["box"], raw_detections)
 
-            # Adaptive ensemble matching (replaces fixed-threshold cosine match)
             t0 = time.time()
-            matched_name, best_score = self.ensemble_matcher.match(
+            matched_key, best_score = self.matcher.match(
                 crop, detected_location=location
             )
             latency_ms = (time.time() - t0) * 1000.0
 
-            if matched_name:
-                print(
-                    f"Ensemble matched detected '{label}' → '{matched_name}' "
-                    f"score={best_score:.4f} latency={latency_ms:.1f}ms"
+            if matched_key:
+                logger.debug(
+                    "Matched detected '%s' -> key=%s score=%.4f latency=%.1fms",
+                    label, matched_key, best_score, latency_ms,
                 )
 
-            final_label = (
-                f"{matched_name} ({best_score:.2f})" if matched_name
-                else f"{label} {conf:.2f}"
-            )
+            matched = matched_key is not None
+            if matched:
+                name = self._display_name(matched_key)
+                owner_id = self._owner_id(matched_key)
+                final_label = f"{name} ({best_score:.2f})"
+                det_location = location
+            else:
+                name = label
+                owner_id = None
+                final_label = f"{label} {conf:.2f}"
+                det_location = "unknown"
+
             if track_id is not None:
                 final_label = f"#{track_id} {final_label}"
 
-            detections.append({
-                "box": [x1, y1, x2, y2],
-                "label": final_label,
-                "confidence": conf,
-                "matched": matched_name is not None,
-                "location": location if matched_name else "unknown",
-                "name": matched_name if matched_name else label,
-                "tracker_id": track_id,
-            })
+            detections.append(
+                {
+                    "box": [x1, y1, x2, y2],
+                    "label": final_label,
+                    "confidence": conf,
+                    "matched": matched,
+                    "location": det_location,
+                    "name": name,
+                    "owner_id": owner_id,
+                    "key": matched_key,
+                    "tracker_id": track_id,
+                }
+            )
             labels.append(final_label)
 
-        # 4. Supervision annotators draw boxes + labels
+        # 4. Draw boxes + labels
         annotated_frame = frame
         if len(detections_sv) > 0:
             annotated_frame = self.box_annotator.annotate(
@@ -214,67 +361,74 @@ class CVEngine:
         return detections, annotated_frame
 
     def check_lost_items(self, current_detections):
-        # current_detections is a list of dicts with 'matched' (bool) and 'label'
-        
-        # 1. Update last_seen for currently detected registered items
+        """Update visibility state and emit LOST alerts for missing items."""
         current_time = time.time()
-        
-        present_items = set()
+
+        present = set()
         for det in current_detections:
             if det["matched"]:
-                name = det["name"]
-                present_items.add(name)
-                
-                # Update tracking info
-                if name not in self.tracked_objects:
-                    self.tracked_objects[name] = {
-                        "first_seen": current_time, 
-                        "last_seen": current_time, 
+                present.add(det["name"])
+                info = self.tracked_objects.setdefault(
+                    det["name"],
+                    {
+                        "first_seen": current_time,
+                        "last_seen": current_time,
                         "status": "VISIBLE",
-                        "last_location": det["location"]
-                    }
-                else:
-                    self.tracked_objects[name]["last_seen"] = current_time
-                    self.tracked_objects[name]["status"] = "VISIBLE"
-                    self.tracked_objects[name]["last_location"] = det["location"]
-        
-        # 2. Check for items that were visible but are now missing
+                        "last_location": det["location"],
+                    },
+                )
+                info["last_seen"] = current_time
+                info["status"] = "VISIBLE"
+                info["last_location"] = det["location"]
+
         alerts = []
         for name, info in self.tracked_objects.items():
-            if name not in present_items:
-                # It's missing
+            if name not in present:
                 time_since_seen = current_time - info["last_seen"]
-                
-                if info["status"] == "VISIBLE" and time_since_seen > 2.0:  # Missing for > 2 seconds
-                    # Trigger alert
+                if info["status"] == "VISIBLE" and time_since_seen > 2.0:
                     info["status"] = "LOST"
                     alerts.append(
-                        f"ALERT: {name} is missing! "
-                        f"Last seen {time_since_seen:.1f}s ago at "
-                        f"{info.get('last_location', 'unknown')}."
+                        {
+                            "item": name,
+                            "message": (
+                                f"ALERT: {name} is missing! "
+                                f"Last seen {time_since_seen:.1f}s ago at "
+                                f"{info.get('last_location', 'unknown')}."
+                            ),
+                        }
                     )
-                    print(f"ALERT: {name} is missing!")
-                    
+                    logger.warning("ALERT: %s is missing!", name)
         return alerts
 
     # ------------------------------------------------------------------
-    # Feedback interface (lets the API surface confirm/reject matches)
+    # Feedback interface (lets the API confirm/reject matches)
     # ------------------------------------------------------------------
 
-    def feedback_correct_match(self, item_name: str):
-        """Called when a user confirms a detection was correct."""
-        self.ensemble_matcher.feedback_true_positive(item_name)
-        self.performance_tracker.record_true_positive(item_name)
+    def _persist_state(self, key):
+        try:
+            save_matcher_state(
+                key,
+                self.matcher.get_confidence(key),
+                self.matcher.get_threshold(key),
+                self.matcher.get_location_priors(key),
+            )
+        except Exception as exc:
+            logger.warning("Could not persist matcher state for %s: %s", key, exc)
 
-    def feedback_wrong_match(self, item_name: str):
-        """Called when a user rejects a detection as incorrect."""
-        self.ensemble_matcher.feedback_false_positive(item_name)
-        self.performance_tracker.record_false_positive(item_name)
+    def feedback_correct_match(self, key):
+        self.matcher.feedback_true_positive(key)
+        self.performance_tracker.record_true_positive(self._display_name(key))
+        self._persist_state(key)
 
-    def feedback_missed_item(self, item_name: str):
-        """Called when a user reports an item was present but not detected."""
-        self.ensemble_matcher.feedback_false_negative(item_name)
-        self.performance_tracker.record_false_negative(item_name)
+    def feedback_wrong_match(self, key):
+        self.matcher.feedback_false_positive(key)
+        self.performance_tracker.record_false_positive(self._display_name(key))
+        self._persist_state(key)
+
+    def feedback_missed_item(self, key):
+        self.matcher.feedback_false_negative(key)
+        self.performance_tracker.record_false_negative(self._display_name(key))
+        self._persist_state(key)
 
     def get_performance_summary(self) -> dict:
         """Return global and per-item performance metrics."""

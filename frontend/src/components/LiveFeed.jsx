@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Camera, AlertTriangle, Settings, RefreshCw } from 'lucide-react';
+import { apiFetch, wsUrl } from '../api';
 
 const LiveFeed = () => {
     const [detections, setDetections] = useState([]);
@@ -11,7 +12,7 @@ const LiveFeed = () => {
 
     useEffect(() => {
         // Fetch current config
-        fetch('http://localhost:8000/config/camera')
+        apiFetch('/config/camera')
             .then(res => res.json())
             .then(data => {
                 const source = data.source;
@@ -38,7 +39,7 @@ const LiveFeed = () => {
             wsRef.current.close();
         }
 
-        const ws = new WebSocket('ws://localhost:8000/ws');
+        const ws = new WebSocket(wsUrl());
         wsRef.current = ws;
 
         ws.onopen = () => {
@@ -92,7 +93,7 @@ const LiveFeed = () => {
             const formData = new FormData();
             formData.append('source', configValue);
 
-            await fetch('http://localhost:8000/config/camera', {
+            await apiFetch('/config/camera', {
                 method: 'POST',
                 body: formData
             });

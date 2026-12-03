@@ -36,3 +36,16 @@ wheels/
 # OS
 .DS_Store
 Thumbs.db
+
+# Test / local artifacts
+.venv-test/
+test_*.db
+backend/test_lost_items.db
+backend/lost_items.db
+backend/reference_images/*.png
+backend/reference_images/*.jpg
+!backend/reference_images/.gitkeep
+
+# Frontend
+frontend/.env
+frontend/.env.local

@@ -246,6 +246,10 @@ class TemporalConfidenceScorer:
     def get_location_prior(self, item_name: str, location: str) -> float:
         return self._location_priors[item_name].get(location, 0.0)
 
+    def get_all_location_priors(self, item_name: str) -> dict:
+        """Return a plain-dict copy of all location priors for an item."""
+        return dict(self._location_priors[item_name])
+
     def set_confidence(self, item_name: str, value: float):
         """Restore persisted confidence from DB."""
         self._confidence[item_name] = max(0.0, min(1.0, value))
@@ -389,6 +393,9 @@ class EnsembleMatcher:
 
     def restore_location_priors(self, item_name: str, priors: dict):
         self.confidence_scorer.set_location_priors(item_name, priors)
+
+    def get_location_priors(self, item_name: str) -> dict:
+        return self.confidence_scorer.get_all_location_priors(item_name)
 
     @property
     def registered_item_names(self):

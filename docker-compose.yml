@@ -1,0 +1,35 @@
+version: "3.9"
+
+services:
+  backend:
+    build: ./backend
+    environment:
+      - LOSTITEM_JWT_SECRET=${LOSTITEM_JWT_SECRET:-please-change-me}
+      - LOSTITEM_ALLOWED_ORIGINS=${LOSTITEM_ALLOWED_ORIGINS:-http://localhost:8080}
+      - LOSTITEM_DB_URL=sqlite:////data/lost_items.db
+    volumes:
+      - backend-data:/data
+      - backend-images:/app/reference_images
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  frontend:
+    build: ./frontend
+    environment:
+      # The browser talks to the backend through the nginx proxy at /api
+      - VITE_API_BASE=/api
+    depends_on:
+      - backend
+    ports:
+      - "8080:80"
+    restart: unless-stopped
+
+volumes:
+  backend-data:
+  backend-images:

@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Upload, Plus, Image as ImageIcon, Camera, X, Trash2 } from 'lucide-react';
+import { apiFetch, fullUrl } from '../api';
 
 const RegisterItem = () => {
     const [items, setItems] = useState([]);
@@ -66,7 +67,7 @@ const RegisterItem = () => {
 
     const fetchItems = async () => {
         try {
-            const response = await fetch('http://localhost:8000/items/');
+            const response = await apiFetch('/items/');
             if (response.ok) {
                 const data = await response.json();
                 setItems(data);
@@ -100,7 +101,7 @@ const RegisterItem = () => {
             formData.append('name', name);
             formData.append('file', file);
 
-            const response = await fetch('http://localhost:8000/register_item/', {
+            const response = await apiFetch('/register_item/', {
                 method: 'POST',
                 body: formData,
             });
@@ -112,10 +113,11 @@ const RegisterItem = () => {
                 setPreview(null);
                 fetchItems(); // Refresh list
             } else {
-                setStatus('error');
+                const data = await response.json().catch(() => ({}));
+                setStatus({ type: 'error', message: data.detail || 'Registration failed.' });
             }
         } catch (error) {
-            setStatus('error');
+            setStatus({ type: 'error', message: 'Network error. Is the backend running?' });
         } finally {
             setIsSubmitting(false);
         }
@@ -128,9 +130,7 @@ const RegisterItem = () => {
         if (!window.confirm("Are you sure you want to delete this item?")) return;
 
         try {
-            const response = await fetch(`http://localhost:8000/items/${id}`, {
-                method: 'DELETE',
-            });
+            const response = await apiFetch(`/items/${id}`, { method: 'DELETE' });
 
             if (response.ok) {
                 fetchItems();
@@ -249,10 +249,10 @@ const RegisterItem = () => {
                         </div>
                     )}
 
-                    {status === 'error' && (
+                    {status?.type === 'error' && (
                         <div className="p-4 bg-red-500/10 border border-red-500/20 text-red-400 rounded-xl flex items-center gap-2">
                             <div className="w-2 h-2 bg-red-500 rounded-full"></div>
-                            Failed to register item. Please try again.
+                            {status.message || 'Failed to register item. Please try again.'}
                         </div>
                     )}
 
@@ -286,7 +286,7 @@ const RegisterItem = () => {
                             <div key={item.id} className="group relative bg-gray-800 rounded-xl overflow-hidden border border-gray-700 shadow-lg hover:border-primary-500 transition-all duration-300">
                                 <div className="aspect-[4/3] bg-gray-900 overflow-hidden relative">
                                     <img
-                                        src={`http://localhost:8000/images/${item.reference_image_path.split('/').pop()}`}
+                                        src={fullUrl(item.reference_image)}
                                         alt={item.name}
                                         className="w-full h-full object-cover transform group-hover:scale-110 transition-transform duration-500"
                                     />

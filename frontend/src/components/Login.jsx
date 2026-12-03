@@ -1,19 +1,49 @@
 import React, { useState } from 'react';
-import { ShieldCheck, Lock, Mail, ArrowRight } from 'lucide-react';
+import { ShieldCheck, Lock, Mail, ArrowRight, UserPlus } from 'lucide-react';
+import { API_BASE, setToken } from '../api';
 
 const Login = ({ onLogin }) => {
     const [email, setEmail] = useState('');
     const [password, setPassword] = useState('');
+    const [fullName, setFullName] = useState('');
+    const [isRegistering, setIsRegistering] = useState(false);
+    const [error, setError] = useState(null);
     const [isLoading, setIsLoading] = useState(false);
 
-    const handleSubmit = (e) => {
+    const handleSubmit = async (e) => {
         e.preventDefault();
         setIsLoading(true);
-        // Mock login delay
-        setTimeout(() => {
+        setError(null);
+
+        const formData = new FormData();
+        formData.append('email', email);
+        formData.append('password', password);
+        if (isRegistering && fullName) formData.append('full_name', fullName);
+
+        try {
+            const response = await fetch(
+                `${API_BASE}/auth/${isRegistering ? 'register' : 'login'}`,
+                { method: 'POST', body: formData }
+            );
+            const data = await response.json();
+
+            if (!response.ok) {
+                setError(data.detail || 'Authentication failed. Please try again.');
+                setIsLoading(false);
+                return;
+            }
+
+            setToken(data.access_token);
             onLogin();
+        } catch (err) {
+            setError('Could not reach the server. Is the backend running?');
             setIsLoading(false);
-        }, 1000);
+        }
+    };
+
+    const toggleMode = () => {
+        setIsRegistering(!isRegistering);
+        setError(null);
     };
 
     return (
@@ -27,11 +57,28 @@ const Login = ({ onLogin }) => {
                     <div className="w-16 h-16 bg-primary-500/10 rounded-xl flex items-center justify-center mb-4 border border-primary-500/20">
                         <img src="/src/assets/logo.png" alt="Logo" className="w-10 h-10" />
                     </div>
-                    <h1 className="text-2xl font-bold">Welcome Back</h1>
-                    <p className="text-gray-400 text-sm mt-1">Sign in to access your security dashboard</p>
+                    <h1 className="text-2xl font-bold">{isRegistering ? 'Create Account' : 'Welcome Back'}</h1>
+                    <p className="text-gray-400 text-sm mt-1">
+                        {isRegistering
+                            ? 'Register to start tracking your items'
+                            : 'Sign in to access your security dashboard'}
+                    </p>
                 </div>
 
                 <form onSubmit={handleSubmit} className="space-y-4 relative z-10">
+                    {isRegistering && (
+                        <div>
+                            <label className="block text-sm text-gray-400 mb-1.5 ml-1">Full Name</label>
+                            <input
+                                type="text"
+                                value={fullName}
+                                onChange={(e) => setFullName(e.target.value)}
+                                className="w-full bg-gray-800/50 border border-gray-700 rounded-xl px-4 py-3 text-white focus:outline-none focus:border-primary-500 focus:ring-1 focus:ring-primary-500 transition-all"
+                                placeholder="Jane Doe"
+                            />
+                        </div>
+                    )}
+
                     <div>
                         <label className="block text-sm text-gray-400 mb-1.5 ml-1">Email Address</label>
                         <div className="relative">
@@ -62,6 +109,12 @@ const Login = ({ onLogin }) => {
                         </div>
                     </div>
 
+                    {error && (
+                        <div className="p-3 bg-red-500/10 border border-red-500/30 text-red-400 rounded-xl text-sm">
+                            {error}
+                        </div>
+                    )}
+
                     <button
                         type="submit"
                         disabled={isLoading}
@@ -71,10 +124,21 @@ const Login = ({ onLogin }) => {
                             <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin"></div>
                         ) : (
                             <>
-                                Sign In
+                                {isRegistering ? 'Create Account' : 'Sign In'}
                                 <ArrowRight size={18} />
                             </>
                         )}
+                    </button>
+
+                    <button
+                        type="button"
+                        onClick={toggleMode}
+                        className="w-full text-sm text-gray-400 hover:text-primary-400 transition-colors flex items-center justify-center gap-1"
+                    >
+                        <UserPlus size={14} />
+                        {isRegistering
+                            ? 'Already have an account? Sign in'
+                            : "Don't have an account? Register"}
                     </button>
                 </form>
 

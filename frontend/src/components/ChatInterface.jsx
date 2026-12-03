@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Send, Bot, User, Mic, MicOff, Volume2, VolumeX } from 'lucide-react';
+import { apiFetch } from '../api';
 
 const ChatInterface = () => {
     const [messages, setMessages] = useState([
@@ -65,7 +66,7 @@ const ChatInterface = () => {
             const formData = new FormData();
             formData.append('query', text);
 
-            const response = await fetch('http://localhost:8000/chat/', {
+            const response = await apiFetch('/chat/', {
                 method: 'POST',
                 body: formData,
             });

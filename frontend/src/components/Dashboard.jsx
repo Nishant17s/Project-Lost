@@ -6,7 +6,7 @@ import Alerts from './Alerts';
 import RegisterItem from './RegisterItem';
 import { LayoutDashboard, Settings as SettingsIcon, Bell, PlusCircle, LogOut } from 'lucide-react';
 
-const Dashboard = ({ onLogout }) => {
+const Dashboard = ({ onLogout, userEmail }) => {
     const [activeView, setActiveView] = useState('dashboard');
 
     const renderContent = () => {
@@ -104,7 +104,8 @@ const Dashboard = ({ onLogout }) => {
 
                 <div className="p-4 border-t border-gray-800">
                     <div className="bg-gray-800 rounded-lg p-4">
-                        <p className="text-xs text-gray-400 mb-2">System Status</p>
+                        <p className="text-xs text-gray-400 mb-2">Signed in as</p>
+                        <p className="text-sm text-gray-200 truncate mb-3">{userEmail || 'Unknown user'}</p>
                         <div className="flex items-center gap-2 text-sm text-primary-400">
                             <div className="w-2 h-2 bg-primary-500 rounded-full animate-pulse"></div>
                             Online & Monitoring

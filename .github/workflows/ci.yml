@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies (CPU, no torch)
+        run: |
+          pip install fastapi==0.115.6 "uvicorn[standard]==0.32.1" opencv-python-headless==4.10.0.84 \
+            numpy==1.26.4 pillow==11.0.0 python-multipart==0.0.20 sqlalchemy==2.0.36 \
+            supervision==0.25.0 PyJWT==2.10.1 "passlib[bcrypt]==1.7.4" bcrypt==4.0.1 \
+            httpx==0.28.1 pytest==8.3.4
+      - name: Run API tests (ML disabled)
+        env:
+          LOSTITEM_DISABLE_ML: "1"
+        run: python -m pytest tests -q
+
+  frontend-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run build
